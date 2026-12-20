@@ -1,68 +1,90 @@
-# DevCrew: a multi-agent coding team orchestrated with LangGraph (Homework 4)
+# DevCrew: a supervisor-led multi-agent coding team on LangGraph (Homework 4)
 
-Give DevCrew a small programming task. Four agents (**planner, coder, tester, reviewer**) work on it as a
-**LangGraph** `StateGraph` over one shared state. Failing tests go back to the coder, and so do review issues. A
-coder that thinks a test is wrong can send it back to the tester. A **human-in-the-loop gate** decides before
-anything is published. The tests are run by code, so "it works" never rests on a model's word.
+Give DevCrew a small programming task. A **supervisor** sits at the centre of a LangGraph `StateGraph` and after
+every step decides who works next. Around it, **coder ∥ tester** and **reviewer ∥ static checker** run as parallel
+branches. Two nodes aren't LLMs at all: the test run and the static checks are plain code, so "it works" never rests on
+a model's word. A **human gate** (`interrupt()`) decides before anything is published.
 
-## Architecture
+## Architecture: hub-and-spoke with parallel branches
 
 ```mermaid
 flowchart TD
-    START([task]) --> P["1. Planner<br/>files, signatures,<br/>acceptance criteria, edge cases"]
-    P -->|plan| C["2. Coder<br/>writes solution files<br/>(never test_*.py)"]
-    C -->|"no tests yet, or<br/>tests_wrong (budget left)"| T["3. Tester<br/>writes test_*.py from the plan"]
-    C -->|code changed| R
-    T --> R["4. run_tests (code, not an LLM)<br/>python -B -m unittest"]
-    R -->|"fail & rounds < max<br/>(feedback = test output)"| C
-    R -->|pass| V["5. Reviewer"]
-    R -->|"fail & out of rounds"| H
-    V -->|"CHANGES & rounds < max<br/>(feedback = issues)"| C
-    V -->|"APPROVE (or out of rounds)"| H{"6. Human gate<br/>LangGraph interrupt()"}
-    H -->|approve| PUB["7. Publish<br/>output/published/&lt;name&gt;/ + REPORT.md"]
-    H -->|"revise (human feedback)"| C
+    START([task]) --> P[Planner<br/>files · signatures · acceptance criteria]
+    P --> C[Coder]
+    P --> T[Tester]
+    C --> RT[[run_tests<br/>unittest · no LLM]]
+    T --> RT
+    RT --> S{{SUPERVISOR<br/>rules first, LLM for judgment calls}}
+    S -->|review| RV[Reviewer]
+    S -->|review| SC[[static_checks<br/>ast · no LLM]]
+    RV --> S
+    SC --> S
+    S -->|fix_code + instructions| C
+    S -->|fix_tests + instructions| T
+    S -->|human| H{Human gate<br/>interrupt}
+    H -->|approve| PUB[Publish]
+    H -->|revise + note| C
     H -->|reject| END([END])
     PUB --> END
 ```
 
+Square double boxes are deterministic code. Two arrows into one node in the same step (coder + tester → run_tests,
+reviewer + static_checks → supervisor) are LangGraph fan-ins: the node runs once, after both branches finish.
+
+### How the supervisor decides
+
+The supervisor first applies **rules**. Only the judgment calls go to the supervisor LLM, and its answer is then checked
+against **hard guards**:
+
+| Situation | Decided by | Next |
+|---|---|---|
+| tests pass, not yet reviewed | rule | review (reviewer ∥ static checks) |
+| review `APPROVE` and static checks clean | rule | human gate |
+| fix rounds used up (`--max-rounds`) | rule | human gate |
+| tests fail | LLM | `fix_code` (the code breaks the plan) or `fix_tests` (a test contradicts the plan), with exact instructions |
+| review `CHANGES` or static-check findings | LLM | `fix_code` with the issues worth a round, or `human` if only nits are left |
+| LLM says `human` while tests fail and rounds remain | guard | overridden to `fix_code` |
+
+Every decision lands in the trace with `by: rule`, `by: llm` or `by: llm, overridden ...`.
+
 ### Shared state (`devcrew/state.py`)
 
-| Field | Written by | Read by | Purpose |
-|---|---|---|---|
-| `task`, `max_rounds`, `workspace` | CLI | all | input and the loop guard |
-| `plan` | planner | coder, tester, reviewer, publish | files, signatures, acceptance criteria, edge cases (`Plan` schema) |
-| `tests_written`, `tests_wrong` | tester / coder | router, tester | first test pass, and the coder's claim that a test contradicts the plan |
-| `test_passed`, `test_output` | run_tests | router, coder, reviewer, human, publish | the real `unittest` result, computed in code |
-| `feedback` | run_tests / reviewer / human gate | coder (then cleared) | the one thing the coder must fix next |
-| `review` | reviewer | router, human gate, publish | `APPROVE` / `CHANGES` + issues (`Review` schema) |
-| `rounds` | coder | router | fix rounds so far; at `max_rounds` the human decides |
-| `approval`, `published_path` | human gate / publish | router, CLI | `approved` / `revise` / `rejected`, and where it was saved |
-| `history` | every node (append-only reducer) | CLI, `result.json` | the local trace: one event per node, with time and tokens |
+| Field | Written by | Read by |
+|---|---|---|
+| `task`, `max_rounds`, `workspace` | CLI | all |
+| `plan` | planner | everyone (the contract the coder and tester build against independently) |
+| `test_passed`, `test_output`, `phase="tested"` | run_tests | supervisor, workers, human gate |
+| `review`, `phase="reviewed"` | reviewer | supervisor, human gate, publish |
+| `checks` | static_checks | supervisor, human gate, publish |
+| `next`, `rounds` | supervisor | router, guards |
+| `coder_feedback` / `tester_feedback` | supervisor, human gate | coder / tester (cleared after use) |
+| `approval`, `published_path` | human gate, publish | router, CLI |
+| `history` | every node (append-only reducer, safe for parallel writes) | CLI, `result.json` |
 
-The code itself lives in the workspace folder, not in the state. Every agent reads the current files from there.
+The code lives in the workspace folder, not in the state. Every agent reads the current files from there.
 
-### Orchestration details
+### Other details
 
-- **Explicit graph, bounded loops.** The routers in `graph.py` are plain functions over the state. Every loop
-  goes through the coder, and every coder fix counts one round. Out of rounds means the human gate, never an
-  endless loop. There is also a LangGraph `recursion_limit` as a hard backstop.
-- **Structured output everywhere.** Each agent returns a Pydantic object (`Plan`, `CodeResult`, `TestSuite`,
-  `Review`). An answer that doesn't match the schema gets one retry with the parse error shown to the model.
-- **Roles enforced in code.** The coder can't write `test_*.py`, and the tester can't write anything else, so
-  neither can "fix" the other's work to make the tests pass. Paths outside the workspace and non-`.py` files are rejected.
-- **Human in the loop.** `interrupt()` + an `InMemorySaver` checkpointer pause the graph. The CLI shows the files,
-  test result and review, then resumes with `Command(resume={"action": "approve" | "revise" | "reject"})`.
-  A `revise` sends the human's note to the coder.
-- **Observability.** A local trace (`history` in `result.json`) has one event per node with seconds and tokens.
-  With `LANGSMITH_TRACING=true`, every node, LLM call and structured output also goes to LangSmith, because LangGraph
-  and LangChain models trace themselves.
+- **Independent tests.** On the first pass the tester runs in parallel with the coder and never sees the code, only
+  the plan, so the tests check the spec rather than whatever the code happens to do.
+- **Structured output everywhere.** Each LLM node returns a Pydantic object (`Plan`, `CodeResult`, `TestSuite`,
+  `Review`, `Decision`). An answer that doesn't parse gets one retry with the error.
+- **Roles enforced in code.** The coder can't write `test_*.py`, and the tester can't write anything else. Paths
+  outside the workspace are rejected.
+- **Static checks.** These run on `ast` with no LLM: syntax errors, planned files and functions missing, risky calls (`eval`,
+  `exec`, `os.system`, `rmtree` ...) and risky imports (`subprocess`, `socket`, `pickle` ...).
+- **Human in the loop.** `interrupt()` + `InMemorySaver` pause the graph. The CLI shows files, tests, review and
+  checks, then resumes with `Command(resume=...)`. A `revise` sends the note to the coder.
+- **Observability.** The local trace (`history` in `result.json`) has one event per node with seconds and tokens and
+  who made each routing decision. With `LANGSMITH_TRACING=true` every node and LLM call also goes to LangSmith.
 
 ## Why LangGraph (vs. n8n)
 
-1. The heart of it is a set of **cycles over a shared state** (tests ⇄ coder, review ⇄ coder, tester ⇄ coder,
-   human ⇄ coder). `StateGraph` + conditional edges model that directly. n8n would need loop nodes and JSON plumbing.
+1. **A dynamic hub with parallel branches.** The supervisor picks the next node at runtime from the state, and
+   fan-out/fan-in (two branches, then a join) is just two edges in and out. In n8n that means Switch + Merge nodes
+   and passing JSON between them by hand.
 2. **`interrupt()` with a checkpointer** gives a real pause-and-resume human gate in a few lines.
-3. One node, `run_tests`, is **not an LLM** but a subprocess. In code it's an ordinary function.
+3. Two nodes (`run_tests`, `static_checks`) are **not LLMs**. In code they're ordinary functions next to the agents.
 4. **Tests in Git.** The whole graph, every loop and every human decision is covered by offline `pytest` tests with
    scripted fake models. An exported n8n workflow can't be unit-tested like that.
 
@@ -76,6 +98,7 @@ The code itself lives in the workspace folder, not in the state. Every agent rea
 | Coder | strong | writes and repairs the code; the hardest job |
 | Tester | fast | test writing from a precise plan is mostly mechanical; the test *run* is done in code |
 | Reviewer | strong | must find problems the tests missed without inventing nits |
+| Supervisor | fast | only judgment calls reach it (rules handle the rest), and its answer is guarded in code |
 
 | `LLM_PROVIDER` | strong / fast default | Key |
 |---|---|---|
@@ -115,13 +138,13 @@ Each run writes `output/<timestamp>/workspace/` (the code and tests), `output/<t
 
 ```text
 homework4/
-├── prompts/              # one Markdown system prompt per agent
+├── prompts/              # one Markdown system prompt per LLM agent (5)
 ├── devcrew/
 │   ├── state.py          # CrewState: the shared TypedDict
 │   ├── models.py         # Pydantic schemas for structured output
 │   ├── workspace.py      # path-checked file writes + the unittest runner
 │   ├── llm.py            # role -> provider/model factory
-│   ├── graph.py          # nodes, routers, StateGraph, interrupt()
+│   ├── graph.py          # nodes, supervisor (rules + LLM + guards), static checks, wiring
 │   └── cli.py            # streaming CLI, human gate prompt, result.json
 ├── tests/test_graph.py   # graph tests with scripted fake models
 └── examples/             # a real run: published code, report, trace
@@ -129,13 +152,15 @@ homework4/
 
 ## Tests
 
-`pytest -v` runs the real compiled graph and real `unittest` runs, with scripted fake models (5 tests):
-- **The full loop.** The planner's first answer doesn't parse and is retried. Tests fail, the coder fixes it, the
-  reviewer asks for changes, the coder fixes them, the human asks for a revision, then approves and the result is
-  published. The test checks the exact node order and that each piece of feedback reached the coder.
+`pytest -v` runs the real compiled graph and real `unittest` runs, with scripted fake models (7 tests):
+- **The full path.** Planner retry after an unparseable answer, coder ∥ tester in parallel, failing tests, the
+  supervisor's fix, reviewer ∥ static checks in parallel, a `CHANGES` review, a fix, a human `revise`, approve, publish.
+  It checks the exact node order and that every instruction reached the coder.
+- **A wrong test.** The supervisor sends the tester back to fix a test that contradicts the plan.
+- **Guard.** The supervisor LLM tries to send failing code to the human and is overridden.
 - **Out of rounds.** The run goes to the human gate, and a reject publishes nothing.
-- **A wrong test.** The coder blames a test, the tester fixes it and the tests pass.
 - **Path and role checks.** `../evil.py` and a coder-written test file are both rejected.
+- **Static checks.** Clean code, risky import and call, a missing function, a missing file, a syntax error.
 - **No tests.** A workspace with no tests counts as failing.
 
 ## Example run and retrospective
@@ -145,5 +170,5 @@ See [examples/](examples/).
 ## Limitations
 
 - `run_tests` runs model-written code on your machine with only a 60 s timeout. Use a container for untrusted tasks.
-- One agent at a time; Python + `unittest` only.
+- Parallel branches only overlap if the model server takes concurrent requests (the local `llama-server -np 1` runs them one after another). Python + `unittest` only.
 - The checkpointer is in memory, so a paused run can't be resumed after the process exits.

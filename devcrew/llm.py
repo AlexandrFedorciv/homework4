@@ -5,10 +5,9 @@ the model for one role, LLM_MODEL for all roles.
 """
 import os
 
-# provider -> (base url, key env var, {role: default model})
 STRONG, FAST = "strong", "fast"
-ROLE_TIER = {"planner": STRONG, "coder": STRONG, "tester": FAST, "reviewer": STRONG}
-PROVIDERS = {
+ROLE_TIER = {"planner": STRONG, "coder": STRONG, "tester": FAST, "reviewer": STRONG, "supervisor": FAST}
+PROVIDERS = {  # provider -> (base url, key env var, {tier: default model})
     "anthropic": (None, "ANTHROPIC_API_KEY", {STRONG: "claude-opus-5-5", FAST: "claude-sonnet-5-5"}),
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", {STRONG: "openai/gpt-oss-120b", FAST: "openai/gpt-oss-20b"}),
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", {STRONG: "gpt-5", FAST: "gpt-5-mini"}),

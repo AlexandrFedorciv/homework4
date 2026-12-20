@@ -25,7 +25,6 @@ class FileOut(BaseModel):
 class CodeResult(BaseModel):
     files: list[FileOut] = Field(description="Solution files to write; full content, never test_*.py")
     notes: str = Field(description="What you did, 1-3 sentences")
-    tests_wrong: str = Field(default="", description="Only if a failing test contradicts the plan: why. Else empty.")
 
 
 class TestSuite(BaseModel):
@@ -37,3 +36,10 @@ class TestSuite(BaseModel):
 class Review(BaseModel):
     verdict: Literal["APPROVE", "CHANGES"]
     issues: list[str] = Field(description="Concrete problems that must be fixed; empty when APPROVE")
+
+
+class Decision(BaseModel):
+    next: Literal["fix_code", "fix_tests", "human"] = Field(
+        description="fix_code: the solution is wrong; fix_tests: a test contradicts the plan; human: good enough, ask the human")
+    reason: str = Field(description="Why, in one sentence")
+    instructions: str = Field(default="", description="Exactly what the chosen worker must change (empty for human)")

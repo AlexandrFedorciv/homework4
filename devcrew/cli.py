@@ -25,6 +25,7 @@ def ask_human(info):
     print(f"files: {', '.join(info['files'])}\ntests passed: {info['test_passed']}  fix rounds: {info['rounds']}")
     if info.get("review"):
         print(f"review: {info['review']['verdict']} {info['review']['issues'] or ''}")
+    print(f"static checks: {info.get('checks') or 'clean'}")
     while True:
         action = input("approve / revise / reject? ").strip().lower()
         if action in ("approve", "revise", "reject"):
