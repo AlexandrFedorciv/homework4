@@ -31,7 +31,7 @@ a model's word. A **human gate** (`interrupt()`) decides before anything is publ
           │      ┌─────────┘  │   │  └───────────┐
           │      │ (parallel) │   │              │
           │  ┌───▼──────┐  ╔══╧═══╧═══════╗  ┌───▼────────┐
-          │  │ reviewer ├─►║ static_checks║  │ human gate │ interrupt()
+          │  │ reviewer │  ║ static_checks║  │ human gate │ interrupt()
           │  └──────────┘  ║  ast, no LLM ║  └─┬────┬───┬─┘
           │                ╚══════════════╝    │    │   │
           │   revise + note                    │    │   │ reject
