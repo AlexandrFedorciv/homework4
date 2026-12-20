@@ -7,28 +7,44 @@ a model's word. A **human gate** (`interrupt()`) decides before anything is publ
 
 ## Architecture: hub-and-spoke with parallel branches
 
-```mermaid
-flowchart TD
-    START([task]) --> P[Planner<br/>files · signatures · acceptance criteria]
-    P --> C[Coder]
-    P --> T[Tester]
-    C --> RT[[run_tests<br/>unittest · no LLM]]
-    T --> RT
-    RT --> S{{SUPERVISOR<br/>rules first, LLM for judgment calls}}
-    S -->|review| RV[Reviewer]
-    S -->|review| SC[[static_checks<br/>ast · no LLM]]
-    RV --> S
-    SC --> S
-    S -->|fix_code + instructions| C
-    S -->|fix_tests + instructions| T
-    S -->|human| H{Human gate<br/>interrupt}
-    H -->|approve| PUB[Publish]
-    H -->|revise + note| C
-    H -->|reject| END([END])
-    PUB --> END
+```
+                              task
+                                │
+                         ┌──────▼──────┐
+                         │   planner   │  files · signatures · acceptance criteria
+                         └──┬───────┬──┘
+                fan-out     │       │     (parallel)
+                    ┌───────▼─┐   ┌─▼───────┐
+          ┌────────►│  coder  │   │ tester  │◄────────┐
+          │         └───────┬─┘   └─┬───────┘         │
+          │       fan-in    │       │                 │
+          │              ╔══▼═══════▼══╗              │
+          │              ║  run_tests  ║  unittest, no LLM
+          │              ╚══════╤══════╝              │
+          │                     │                     │
+          │ fix_code     ┌──────▼──────┐   fix_tests  │
+          ├──────────────┤ SUPERVISOR  ├──────────────┘
+          │              │ rules → LLM │
+          │              │  → guards   │
+          │              └─┬──▲───▲──┬─┘
+          │       review   │  │   │  │  human
+          │      ┌─────────┘  │   │  └───────────┐
+          │      │ (parallel) │   │              │
+          │  ┌───▼──────┐  ╔══╧═══╧═══════╗  ┌───▼────────┐
+          │  │ reviewer ├─►║ static_checks║  │ human gate │ interrupt()
+          │  └──────────┘  ║  ast, no LLM ║  └─┬────┬───┬─┘
+          │                ╚══════════════╝    │    │   │
+          │   revise + note                    │    │   │ reject
+          └────────────────────────────────────┘    │   ▼
+                                           approve  │  END
+                                              ┌─────▼─────┐
+                                              │  publish  │──► END
+                                              └───────────┘
+
+   ┌─┐ LLM agent    ╔═╗ plain code    reviewer and static_checks both return to the supervisor
 ```
 
-Square double boxes are deterministic code. Two arrows into one node in the same step (coder + tester → run_tests,
+Double-line boxes are deterministic code. Two arrows into one node in the same step (coder + tester → run_tests,
 reviewer + static_checks → supervisor) are LangGraph fan-ins: the node runs once, after both branches finish.
 
 ### How the supervisor decides
